@@ -3,11 +3,12 @@
 #
 #     sh <(wget -O - https://raw.githubusercontent.com/LEH1CH/dualroute-install/main/install.sh)
 #
-# Пакеты лежат в приватном репозитории LEH1CH/dualroute-openwrt, поэтому скрипт спрашивает токен GitHub того, кого
-# туда пригласили: Tokens (classic) с правом repo — https://github.com/settings/tokens/new?scopes=repo&description=dualroute
-# (fine-grained токен чужой репозиторий не видит). Токен не печатается и не попадает в список процессов (curl
-# читает заголовок из файла с правами 600); после установки он остаётся на роутере для страницы «Обновления».
-# Без доступа к репозиторию скрипт ничего не скачает. Токен можно передать и так: DUALROUTE_TOKEN=… sh install.sh
+# Пакеты лежат в закрытом репозитории пакетов LEH1CH/dualroute-packages (только файлы релизов), поэтому скрипт спрашивает
+# токен доступа: «только чтение» на этот репозиторий (github_pat_…) — его даёт владелец dualroute. Подходит и свой
+# токен соавтора репозитория исходников LEH1CH/dualroute-openwrt (Tokens (classic) с правом repo) — тогда пакеты
+# берутся оттуда. Токен не печатается и не попадает в список процессов (curl читает заголовок из файла с правами
+# 600); после установки он остаётся на роутере — обновления кнопкой на странице «Обновления» работают сразу.
+# Без доступа скрипт ничего не скачает. Токен можно передать и так: DUALROUTE_TOKEN=… sh install.sh
 #
 # Что делает: проверяет OpenWrt и архитектуру пакетов (/etc/apk/arch), ставит curl, скачивает последний релиз
 # (release.json, SHA256SUMS.txt) и пакеты под эту архитектуру, сверяет контрольные суммы, останавливает podkop
@@ -19,10 +20,13 @@
 #
 # Этот файл — копия tools/install/install.sh из LEH1CH/dualroute-openwrt; правится там.
 
-REPO=LEH1CH/dualroute-openwrt
+PKG_REPO=LEH1CH/dualroute-packages        # репозиторий пакетов: токен доступа → /etc/dualroute/packages.token
+OLD_REPO=LEH1CH/dualroute-openwrt         # репозиторий исходников: свой токен соавтора → /etc/dualroute/github.token
+REPO=$PKG_REPO
 API=${DUALROUTE_API:-https://api.github.com}   # другой адрес — только для проверки на макете
 WORK=/tmp/dualroute-install
-TOKEN_FILE=/etc/dualroute/github.token
+PKG_TOKEN=/etc/dualroute/packages.token
+OLD_TOKEN=/etc/dualroute/github.token
 
 say() { echo "$*"; }
 die() { echo "ОШИБКА: $*" >&2; rm -rf "$WORK"; exit 1; }
@@ -55,17 +59,20 @@ say "Обновляю список пакетов OpenWrt…"
 apk update >/dev/null 2>&1 || die "apk update не прошёл — есть ли интернет на роутере?"
 command -v curl >/dev/null || apk add curl >/dev/null 2>&1 || die "не ставится curl"
 
-# Токен: сохранённый (повторная установка), из DUALROUTE_TOKEN или спросить
+# Токен: сохранённый (повторная установка: сначала доступ к пакетам), из DUALROUTE_TOKEN или спросить
 HDR="$WORK/token"
-if [ -z "$DUALROUTE_TOKEN" ] && [ -s "$TOKEN_FILE" ]; then
-	(umask 077; cp "$TOKEN_FILE" "$HDR")
+if [ -z "$DUALROUTE_TOKEN" ] && [ -s "$PKG_TOKEN" ]; then
+	(umask 077; cp "$PKG_TOKEN" "$HDR")
+	say "Токен доступа к пакетам — сохранённый на роутере"
+elif [ -z "$DUALROUTE_TOKEN" ] && [ -s "$OLD_TOKEN" ]; then
+	(umask 077; cp "$OLD_TOKEN" "$HDR")
 	say "Токен GitHub — сохранённый на роутере"
 else
 	t=$DUALROUTE_TOKEN
 	if [ -z "$t" ]; then
 		say ""
-		say "Нужен токен GitHub с доступом к $REPO (вас должны пригласить в репозиторий):"
-		say "  https://github.com/settings/tokens/new?scopes=repo&description=dualroute — Tokens (classic), право repo"
+		say "Нужен токен доступа к пакетам dualroute (github_pat_…) — его даёт владелец dualroute."
+		say "Соавтор репозитория $OLD_REPO может вставить свой токен GitHub (Tokens (classic), право repo)."
 		printf "Токен (ввод не виден): "
 		stty -echo 2>/dev/null </dev/tty
 		read -r t </dev/tty
@@ -78,14 +85,29 @@ else
 	t=
 fi
 
+# Чей токен: открывает репозиторий пакетов — берём оттуда, иначе — репозиторий исходников (свой токен соавтора)
+probe() {
+	curl -sS -m 60 -H @"$HDR" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
+		-A dualroute-install -o /dev/null -w '%{http_code}' "$API/repos/$1" 2>"$WORK/curl.err"
+}
+code=$(probe "$PKG_REPO")
+case "$code" in
+200) REPO=$PKG_REPO; TOKEN_FILE=$PKG_TOKEN ;;
+401) die "токен GitHub не принят — попросите новый" ;;
+000) die "нет связи с GitHub: $(cat "$WORK/curl.err")" ;;
+*)
+	[ "$(probe "$OLD_REPO")" = 200 ] || die "у токена нет доступа ни к $PKG_REPO, ни к $OLD_REPO (код $code)"
+	REPO=$OLD_REPO; TOKEN_FILE=$OLD_TOKEN ;;
+esac
+
 # Запрос к API GitHub: gh <url> <accept> <файл>
 gh() {
 	code=$(curl -sS -L -m 120 -H @"$HDR" -H "Accept: $2" -H 'X-GitHub-Api-Version: 2022-11-28' -A dualroute-install \
 		-o "$3" -w '%{http_code}' "$1" 2>"$WORK/curl.err")
 	case "$code" in
 	200) return 0 ;;
-	401) die "токен GitHub не принят — создайте новый" ;;
-	403|404) die "нет доступа к $REPO: у токена нет права repo или вас не пригласили в репозиторий (код $code)" ;;
+	401) die "токен GitHub не принят — попросите новый" ;;
+	403|404) die "нет доступа к $REPO (код $code)" ;;
 	000) die "нет связи с GitHub: $(cat "$WORK/curl.err")" ;;
 	*) die "GitHub ответил кодом $code" ;;
 	esac
@@ -142,10 +164,12 @@ say ""
 apk info -v 2>/dev/null | grep -E '^(luci-app-)?dualroute' | sed 's/^/  /'
 say ""
 say "Готово: dualroute ${VERSION#v} стоит. LuCI: http://${LAN:-192.168.1.1} → Службы → dualroute"
-if [ -n "$PODKOP" ]; then
+if uci -q show dualroute | grep -Eq '=(profile|subscription)$'; then
+	say "Настройки dualroute на месте — профили и подписки те же."
+elif [ -n "$PODKOP" ]; then
 	say "podkop остановлен до перезагрузки — пока его настройки не перенесены, VPN не работает (интернет идёт напрямую)."
-	say "Перенести профили, сервисы и свои списки: «Обзор» → «Найдены настройки podkop» → «Перенести»."
+	say "Перенести профили, сервисы и свои списки: мастер первой настройки → «Перенести из podkop»."
 else
-	say "Дальше: «Профили» → «Добавить по ссылке» (vless://, hy2://, trojan://, ss://) или «Подписка», потом включить на «Обзоре»."
+	say "Дальше: откроется мастер первой настройки — ссылка подписки или профилей, что пускать через VPN, проверка."
 fi
-say "Обновления — кнопкой на странице «Обновления»: токен уже сохранён на роутере."
+say "Обновления — кнопкой на странице «Обновления»: доступ уже сохранён на роутере."
