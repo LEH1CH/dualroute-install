@@ -25,6 +25,7 @@ OLD_REPO=LEH1CH/dualroute-openwrt         # репозиторий исходн�
 REPO=$PKG_REPO
 API=${DUALROUTE_API:-https://api.github.com}   # другой адрес — только для проверки на макете
 WORK=
+TTY_STATE=
 PKG_TOKEN=/etc/dualroute/packages.token
 OLD_TOKEN=/etc/dualroute/github.token
 
@@ -56,7 +57,9 @@ case "$API" in
 https://api.github.com|http://127.0.0.1:8098) ;;
 *) die "недопустимый адрес API" ;;
 esac
-trap 'stty echo 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
+trap '[ -z "$TTY_STATE" ] || stty "$TTY_STATE" 2>/dev/null </dev/tty; rm -rf "$WORK"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 say "Обновляю список пакетов OpenWrt…"
 apk update >/dev/null 2>&1 || die "apk update не прошёл — есть ли интернет на роутере?"
@@ -74,13 +77,17 @@ elif [ -z "$DUALROUTE_TOKEN" ] && [ -s "$OLD_TOKEN" ]; then
 else
 	t=$DUALROUTE_TOKEN
 	if [ -z "$t" ]; then
+		command -v stty >/dev/null || apk add coreutils-stty >/dev/null 2>&1 ||
+			die "не ставится coreutils-stty для скрытого ввода токена"
+		TTY_STATE=$(stty -g 2>/dev/null </dev/tty) || die "для ввода токена нужна консоль роутера"
+		stty -echo 2>/dev/null </dev/tty || die "не удалось скрыть ввод токена"
 		say ""
 		say "Нужен токен доступа к пакетам dualroute (github_pat_…) — его даёт владелец dualroute."
 		say "Соавтор репозитория $OLD_REPO может вставить свой токен GitHub (Tokens (classic), право repo)."
 		printf "Токен (ввод не виден): "
-		stty -echo 2>/dev/null </dev/tty
-		read -r t </dev/tty
-		stty echo 2>/dev/null </dev/tty
+		read -r t </dev/tty || die "ввод токена прерван"
+		stty "$TTY_STATE" 2>/dev/null </dev/tty || die "не удалось восстановить настройки терминала"
+		TTY_STATE=
 		echo
 	fi
 	t=$(echo "$t" | tr -d ' \r\n')
