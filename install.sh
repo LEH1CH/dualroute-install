@@ -24,12 +24,12 @@ PKG_REPO=LEH1CH/dualroute-packages        # репозиторий пакето�
 OLD_REPO=LEH1CH/dualroute-openwrt         # репозиторий исходников: свой токен соавтора → /etc/dualroute/github.token
 REPO=$PKG_REPO
 API=${DUALROUTE_API:-https://api.github.com}   # другой адрес — только для проверки на макете
-WORK=/tmp/dualroute-install
+WORK=
 PKG_TOKEN=/etc/dualroute/packages.token
 OLD_TOKEN=/etc/dualroute/github.token
 
 say() { echo "$*"; }
-die() { echo "ОШИБКА: $*" >&2; rm -rf "$WORK"; exit 1; }
+die() { echo "ОШИБКА: $*" >&2; [ -z "$WORK" ] || rm -rf "$WORK"; exit 1; }
 
 ZAPRET="dualroute-zapret2 dualroute-zapret1"
 EXTRA=""
@@ -51,12 +51,16 @@ ARCH=$(head -n 1 /etc/apk/arch 2>/dev/null)
 [ -n "$ARCH" ] || die "не удалось узнать архитектуру пакетов (/etc/apk/arch)"
 say "Роутер: $(cat /tmp/sysinfo/model 2>/dev/null), OpenWrt $DISTRIB_RELEASE, пакеты $ARCH"
 
-rm -rf "$WORK"
-mkdir -p "$WORK" && chmod 700 "$WORK" || die "не создать $WORK"
+WORK=$(mktemp -d /tmp/dualroute-install.XXXXXX) || die "не создать временный каталог"
+case "$API" in
+https://api.github.com|http://127.0.0.1:8098) ;;
+*) die "недопустимый адрес API" ;;
+esac
 trap 'stty echo 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 
 say "Обновляю список пакетов OpenWrt…"
 apk update >/dev/null 2>&1 || die "apk update не прошёл — есть ли интернет на роутере?"
+command -v usign >/dev/null || apk add usign >/dev/null 2>&1 || die "не ставится usign"
 command -v curl >/dev/null || apk add curl >/dev/null 2>&1 || die "не ставится curl"
 
 # Токен: сохранённый (повторная установка: сначала доступ к пакетам), из DUALROUTE_TOKEN или спросить
@@ -87,7 +91,7 @@ fi
 
 # Чей токен: открывает репозиторий пакетов — берём оттуда, иначе — репозиторий исходников (свой токен соавтора)
 probe() {
-	curl -sS -m 60 -H @"$HDR" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
+	curl -q -sS -m 60 -H @"$HDR" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
 		-A dualroute-install -o /dev/null -w '%{http_code}' "$API/repos/$1" 2>"$WORK/curl.err"
 }
 code=$(probe "$PKG_REPO")
@@ -102,7 +106,8 @@ esac
 
 # Запрос к API GitHub: gh <url> <accept> <файл>
 gh() {
-	code=$(curl -sS -L -m 120 -H @"$HDR" -H "Accept: $2" -H 'X-GitHub-Api-Version: 2022-11-28' -A dualroute-install \
+	case "$1" in "$API"/*) ;; *) die "недопустимый адрес файла" ;; esac
+	code=$(curl -q -gsS -L --proto-redir =https -m 120 -H @"$HDR" -H "Accept: $2" -H 'X-GitHub-Api-Version: 2022-11-28' -A dualroute-install \
 		-o "$3" -w '%{http_code}' "$1" 2>"$WORK/curl.err")
 	case "$code" in
 	200) return 0 ;;
@@ -118,11 +123,26 @@ gh "$API/repos/$REPO/releases/latest" application/vnd.github+json "$WORK/rel.jso
 VERSION=$(jsonfilter -i "$WORK/rel.json" -e '@.tag_name')
 [ -n "$VERSION" ] || die "ответ GitHub не похож на релиз"
 asset() { jsonfilter -i "$WORK/rel.json" -e "@.assets[@.name='$1'].url"; }
-for f in release.json SHA256SUMS.txt; do
+for f in SHA256SUMS.txt SHA256SUMS.txt.sig release.json; do
 	u=$(asset "$f")
 	[ -n "$u" ] || die "в релизе $VERSION нет $f"
 	gh "$u" application/octet-stream "$WORK/$f"
 done
+
+cat > "$WORK/key" <<'KEY'
+untrusted comment: dualroute releases
+RWSjM/bxEluYlMNntGxOAeHX5ntjvKClB6RrKrZ4XLNiEB94vIY/hYd2
+KEY
+usign -V -q -p "$WORK/key" -m "$WORK/SHA256SUMS.txt" -x "$WORK/SHA256SUMS.txt.sig" ||
+	die "Подпись релиза не подтверждена"
+
+verify_file() {
+	expected=$(awk -v name="$1" '$2 == name {print $1}' "$WORK/SHA256SUMS.txt")
+	[ -n "$expected" ] && [ "$(sha256sum "$WORK/$1" | cut -d' ' -f1)" = "$expected" ] ||
+		die "$1: контрольная сумма не совпала"
+}
+verify_file release.json
+[ "$(jsonfilter -i "$WORK/release.json" -e '@.version')" = "${VERSION#v}" ] || die "версия релиза не совпала"
 
 FILES=""
 for n in $WANT; do
@@ -134,13 +154,12 @@ for n in $WANT; do
 		*) die "в релизе $VERSION нет пакета $n" ;;
 		esac
 	fi
+	case "$file" in *[!A-Za-z0-9._-]*) die "недопустимое имя пакета" ;; "$n"-*.apk) ;; *) die "неверный пакет" ;; esac
 	u=$(asset "$file")
 	[ -n "$u" ] || die "в релизе нет файла $file"
 	say "  скачиваю $file"
 	gh "$u" application/octet-stream "$WORK/$file"
-	sum=$(grep "  $file\$" "$WORK/SHA256SUMS.txt" | cut -d' ' -f1)
-	[ -n "$sum" ] && [ "$(sha256sum "$WORK/$file" | cut -d' ' -f1)" = "$sum" ] ||
-		die "$file: контрольная сумма не совпала — файл повреждён"
+	verify_file "$file"
 	FILES="$FILES $WORK/$file"
 done
 
@@ -157,13 +176,23 @@ say "Ставлю dualroute ${VERSION#v} (зависимости — из реп
 apk add --allow-untrusted $FILES || die "apk add не прошёл — подробности выше; повторить — та же команда"
 
 mkdir -p /etc/dualroute
-(umask 077; cp "$HDR" "$TOKEN_FILE.new") && mv "$TOKEN_FILE.new" "$TOKEN_FILE"
+(umask 077; cp "$HDR" "$TOKEN_FILE.new" && chmod 600 "$TOKEN_FILE.new") && mv "$TOKEN_FILE.new" "$TOKEN_FILE" ||
+	die "пакеты установлены, не удалось сохранить доступ к обновлениям"
+# Комплект первой установки для автоматического отката при следующем обновлении.
+KEEP=/etc/dualroute/packages
+if mkdir -p "$KEEP" && cache=$(mktemp -d "$KEEP/install.XXXXXX") && cp $FILES "$cache/" &&
+	rm -rf "$KEEP/current" && mv "$cache" "$KEEP/current"; then
+	say "Пакеты сохранены для отката"
+else
+	[ -z "$cache" ] || rm -rf "$cache"
+	say "Не удалось сохранить пакеты. Автооткат при следующем обновлении недоступен."
+fi
 
 LAN=$(uci -q get network.lan.ipaddr | cut -d/ -f1)
 say ""
 apk info -v 2>/dev/null | grep -E '^(luci-app-)?dualroute' | sed 's/^/  /'
 say ""
-say "Готово: dualroute ${VERSION#v} стоит. LuCI: http://${LAN:-192.168.1.1} → Службы → dualroute"
+say "Готово: dualroute ${VERSION#v} стоит. LuCI: https://${LAN:-192.168.1.1} → Службы → dualroute"
 if uci -q show dualroute | grep -Eq '=(profile|subscription)$'; then
 	say "Настройки dualroute на месте — профили и подписки те же."
 elif [ -n "$PODKOP" ]; then
